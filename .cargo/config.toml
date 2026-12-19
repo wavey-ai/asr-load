@@ -1,0 +1,4 @@
+[build]
+rustflags = ["--cfg", "reqwest_unstable"]
+
+# Keep HTTP/3 support for reqwest without requiring callers to export RUSTFLAGS manually.

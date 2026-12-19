@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>Latency Chart Test</title>
+  <style>
+    body { background: #0f172a; color: #e2e8f0; font-family: system-ui; padding: 20px; }
+    .transcript-label { color: #94a3b8; font-size: 12px; margin-bottom: 8px; }
+
+    /* Latency Timeline Chart */
+    .latency-chart-section {
+      margin-top: 16px;
+      padding: 12px;
+      background: #0d1829;
+      border-radius: 6px;
+      border: 1px solid #1e3a5f;
+    }
+
+    .latency-scroll-container {
+      overflow-x: auto;
+      overflow-y: visible;
+      padding-bottom: 10px;
+    }
+
+    .latency-chart {
+      margin-top: 8px;
+      min-width: 100%;
+    }
+
+    .latency-row {
+      display: flex;
+      align-items: center;
+      height: 28px;
+      margin-bottom: 4px;
+    }
+    .latency-row-label {
+      width: 50px;
+      font-size: 10px;
+      font-weight: 600;
+      flex-shrink: 0;
+      position: sticky;
+      left: 0;
+      background: #0d1829;
+      z-index: 5;
+    }
+    .latency-row-label.interim-label { color: #fbbf24; }
+    .latency-row-label.final-label { color: #34d399; }
+    .latency-track {
+      height: 20px;
+      background: rgba(255, 255, 255, 0.03);
+      border-radius: 3px;
+      position: relative;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      flex-shrink: 0;
+    }
+    .latency-marker {
+      position: absolute;
+      top: 2px;
+      width: 3px;
+      height: 16px;
+      border-radius: 1px;
+      transform: translateX(-50%);
+      cursor: pointer;
+      transition: transform 0.1s, opacity 0.1s;
+    }
+    .latency-marker:hover {
+      transform: translateX(-50%) scaleX(2);
+      z-index: 10;
+    }
+    .latency-marker.interim-marker { background: #fbbf24; opacity: 0.8; }
+    .latency-marker.final-marker { background: #34d399; opacity: 0.9; }
+    .latency-axis {
+      display: flex;
+      align-items: flex-start;
+      margin-top: 2px;
+    }
+    .latency-axis-track {
+      height: 16px;
+      position: relative;
+      border-top: 1px solid rgba(255, 255, 255, 0.15);
+      flex-shrink: 0;
+    }
+    .latency-tick {
+      position: absolute;
+      top: 2px;
+      transform: translateX(-50%);
+      font-size: 9px;
+      color: #6b7280;
+      white-space: nowrap;
+    }
+
+    /* Text labels section below the chart */
+    .latency-text-section {
+      margin-top: 8px;
+      position: relative;
+      margin-left: 50px;
+      height: 500px;
+    }
+    .latency-text-item {
+      position: absolute;
+      top: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+    }
+    .latency-text-line {
+      width: 1px;
+      flex-shrink: 0;
+    }
+    .latency-text-line.interim-line { background: rgba(251, 191, 36, 0.4); }
+    .latency-text-line.final-line { background: rgba(52, 211, 153, 0.4); }
+    .latency-text-label {
+      font-size: 8px;
+      writing-mode: vertical-rl;
+      text-orientation: mixed;
+      white-space: nowrap;
+      padding: 2px;
+    }
+    .latency-text-label.interim-text { color: #fbbf24; opacity: 0.6; }
+    .latency-text-label.final-text { color: #34d399; opacity: 0.85; }
+  </style>
+</head>
+<body>
+  <h2>Result Latency Timeline - Real Staging Data</h2>
+  <p>Real streaming results from staging - scroll horizontally to see full timeline</p>
+
+  <div class="latency-chart-section">
+    <div class="transcript-label" id="chart-label"></div>
+    <div class="latency-scroll-container">
+      <div class="latency-chart" id="chart-container"></div>
+    </div>
+  </div>
+
+  <script>
+    // Real data from staging test - single stream with 30 clips
+    const timed_segments = [
+      { time_ms: 989, is_final: false, text: "Mm-hmm." },
+      { time_ms: 2049, is_final: false, text: "A tusk is used to make costs." },
+      { time_ms: 2049, is_final: true, text: "A tusk is used to make costs." },
+      { time_ms: 4412, is_final: false, text: "A tusk is used to make costs. A big wet" },
+      { time_ms: 5441, is_final: false, text: "Gift, a big wet stain was on the round carpet." },
+      { time_ms: 5441, is_final: true, text: "Gift, a big wet stain was on the round carpet." },
+      { time_ms: 7544, is_final: false, text: "A blue crane is a tall wading bird." },
+      { time_ms: 7544, is_final: true, text: "A blue crane is a tall wading bird." },
+      { time_ms: 9298, is_final: false, text: "A bowl of rice is free with the chicken stew." },
+      { time_ms: 9298, is_final: true, text: "A bowl of rice is free with the chicken stew." },
+      { time_ms: 10828, is_final: false, text: "stew." },
+      { time_ms: 10831, is_final: true, text: "stew." },
+      { time_ms: 12427, is_final: false, text: "flood. A brown leather bag hung from its strap." },
+      { time_ms: 12427, is_final: true, text: "flood. A brown leather bag hung from its strap." },
+      { time_ms: 14130, is_final: false, text: "A castle built from sand fails to endure." },
+      { time_ms: 14130, is_final: true, text: "A castle built from sand fails to endure." },
+      { time_ms: 16017, is_final: false, text: "Saved the day for us. A chink in the wall allowed a draft." },
+      { time_ms: 16017, is_final: true, text: "Saved the day for us. A chink in the wall allowed a draft to blow." },
+      { time_ms: 18323, is_final: false, text: "A clean neck means a neat collar." },
+      { time_ms: 18323, is_final: true, text: "A clean neck means a neat collar a cloud of dust stung his tender eyes." },
+      { time_ms: 21075, is_final: false, text: "Health and zest. The cone costs five cents." },
+      { time_ms: 21075, is_final: true, text: "Health and zest. The cone costs five cents on Monday. A cramp is no small danger." },
+      { time_ms: 24427, is_final: false, text: "A cruise in warm waters in a sleek yacht is fun." },
+      { time_ms: 24427, is_final: true, text: "A cruise in warm waters in a sleek yacht is fun a cup of sugar makes sweet fudge." },
+      { time_ms: 28336, is_final: false, text: "A dash of pepper spoils beef stew." },
+      { time_ms: 28336, is_final: true, text: "A dash of pepper spoils beef stew. A fence cuts through the corner lot. A filing case." },
+      { time_ms: 32789, is_final: false, text: "Hard to buy. A flat pack takes less luggage space." },
+      { time_ms: 32789, is_final: true, text: "Hard to buy. A flat pack takes less luggage space. Bus equal to that would move the earth." },
+      { time_ms: 37374, is_final: false, text: "A fresh start will work such wonders." },
+      { time_ms: 38522, is_final: false, text: "A fresh start will work such wonders. A firm muff is stylish." },
+      { time_ms: 38522, is_final: true, text: "A fresh start will work such wonders. A firm muff is stylish once more. A gem in the rough." },
+      { time_ms: 42094, is_final: false, text: "And costly. The good book informs of what we ought to know." },
+      { time_ms: 42094, is_final: true, text: "And costly. The good book informs of what we ought to know. A grey mare walked before the colt." },
+      { time_ms: 45689, is_final: false, text: "A joy to every child is the swambo." },
+      { time_ms: 45689, is_final: true, text: "A joy to every child is the swambo a king ruled the state in the early days." },
+      { time_ms: 48285, is_final: false, text: "Mm-hmm." },
+      { time_ms: 48291, is_final: true, text: "Mm-hmm." },
+      { time_ms: 50912, is_final: false, text: "Mm-hmm." },
+      { time_ms: 50912, is_final: true, text: "Mm-hmm." },
+      { time_ms: 53480, is_final: false, text: "Mm-hmm." },
+      { time_ms: 53482, is_final: true, text: "Mm-hmm." },
+      { time_ms: 56046, is_final: false, text: "Mm-hmm." },
+      { time_ms: 56046, is_final: true, text: "Mm-hmm." },
+      { time_ms: 58249, is_final: false, text: "Mm-hmm." },
+      { time_ms: 58249, is_final: true, text: "Mm-hmm." },
+      { time_ms: 60369, is_final: false, text: "Mm-hmm." },
+      { time_ms: 60369, is_final: true, text: "Mm-hmm." },
+    ];
+
+    const interims = timed_segments.filter(s => !s.is_final);
+    const finals = timed_segments.filter(s => s.is_final);
+    const maxTime = Math.max(...timed_segments.map(s => s.time_ms));
+
+    // Scale: 100px per second for good readability
+    const pxPerSecond = 100;
+    const trackWidth = (maxTime / 1000) * pxPerSecond;
+
+    document.getElementById('chart-label').textContent =
+      `Result Latency Timeline (${interims.length} interim, ${finals.length} final) - ${(maxTime/1000).toFixed(1)}s total:`;
+
+    const chart = document.getElementById('chart-container');
+    chart.style.width = (trackWidth + 60) + 'px';
+
+    // Interim row
+    const interimRow = document.createElement('div');
+    interimRow.className = 'latency-row';
+    const interimLabel = document.createElement('span');
+    interimLabel.className = 'latency-row-label interim-label';
+    interimLabel.textContent = 'Interim';
+    interimRow.appendChild(interimLabel);
+    const interimTrack = document.createElement('div');
+    interimTrack.className = 'latency-track';
+    interimTrack.style.width = trackWidth + 'px';
+    interims.forEach((seg, idx) => {
+      const px = (seg.time_ms / 1000) * pxPerSecond;
+      const marker = document.createElement('div');
+      marker.className = 'latency-marker interim-marker';
+      marker.style.left = px + 'px';
+      marker.title = `Interim ${idx + 1}: ${(seg.time_ms / 1000).toFixed(2)}s\n${seg.text}`;
+      interimTrack.appendChild(marker);
+    });
+    interimRow.appendChild(interimTrack);
+    chart.appendChild(interimRow);
+
+    // Final row
+    const finalRow = document.createElement('div');
+    finalRow.className = 'latency-row';
+    const finalLabel = document.createElement('span');
+    finalLabel.className = 'latency-row-label final-label';
+    finalLabel.textContent = 'Final';
+    finalRow.appendChild(finalLabel);
+    const finalTrack = document.createElement('div');
+    finalTrack.className = 'latency-track';
+    finalTrack.style.width = trackWidth + 'px';
+    finals.forEach((seg, idx) => {
+      const px = (seg.time_ms / 1000) * pxPerSecond;
+      const marker = document.createElement('div');
+      marker.className = 'latency-marker final-marker';
+      marker.style.left = px + 'px';
+      marker.title = `Final ${idx + 1}: ${(seg.time_ms / 1000).toFixed(2)}s\n${seg.text}`;
+      finalTrack.appendChild(marker);
+    });
+    finalRow.appendChild(finalTrack);
+    chart.appendChild(finalRow);
+
+    // Time axis
+    const axisRow = document.createElement('div');
+    axisRow.className = 'latency-axis';
+    const axisPad = document.createElement('span');
+    axisPad.className = 'latency-row-label';
+    axisRow.appendChild(axisPad);
+    const axisTrack = document.createElement('div');
+    axisTrack.className = 'latency-axis-track';
+    axisTrack.style.width = trackWidth + 'px';
+    // Tick every 5 seconds for longer timelines
+    const tickInterval = maxTime > 30000 ? 5 : 1;
+    for (let s = 0; s <= Math.ceil(maxTime / 1000); s += tickInterval) {
+      const tick = document.createElement('span');
+      tick.className = 'latency-tick';
+      tick.style.left = (s * pxPerSecond) + 'px';
+      tick.textContent = s + 's';
+      axisTrack.appendChild(tick);
+    }
+    axisRow.appendChild(axisTrack);
+    chart.appendChild(axisRow);
+
+    // Text labels - show all results, offset horizontally if they would overlap
+    const textSection = document.createElement('div');
+    textSection.className = 'latency-text-section';
+    textSection.style.width = (trackWidth + 200) + 'px';
+
+    // Sort all segments by time
+    const allSegments = [...timed_segments].sort((a, b) => a.time_ms - b.time_ms);
+
+    // Track where each label ends (rightmost edge) to offset next label if needed
+    const labelWidth = 12; // Width of vertical label (font-size 8px + padding)
+    let nextAvailableX = 0;
+
+    allSegments.forEach((seg, idx) => {
+      let px = (seg.time_ms / 1000) * pxPerSecond;
+
+      // If this label would overlap with previous, offset it to the right
+      if (px < nextAvailableX) {
+        px = nextAvailableX;
+      }
+
+      // Update next available position
+      nextAvailableX = px + labelWidth;
+
+      const item = document.createElement('div');
+      item.className = 'latency-text-item';
+      item.style.left = px + 'px';
+
+      const lineClass = seg.is_final ? 'final-line' : 'interim-line';
+      const textClass = seg.is_final ? 'final-text' : 'interim-text';
+
+      const line = document.createElement('div');
+      line.className = 'latency-text-line ' + lineClass;
+      line.style.height = '20px';
+      item.appendChild(line);
+
+      const label = document.createElement('span');
+      label.className = 'latency-text-label ' + textClass;
+      const typePrefix = seg.is_final ? 'F: ' : 'I: ';
+      label.textContent = typePrefix + seg.text;
+      label.title = `${seg.is_final ? 'Final' : 'Interim'} @ ${(seg.time_ms/1000).toFixed(2)}s`;
+      item.appendChild(label);
+
+      textSection.appendChild(item);
+    });
+
+    chart.appendChild(textSection);
+  </script>
+</body>
+</html>
