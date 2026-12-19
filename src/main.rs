@@ -10023,6 +10023,9 @@ async fn run_traceroutes_for_targets(urls: &[String]) -> Vec<TracerouteResult> {
     // Extract unique hosts from URLs
     let mut host_to_labels: HashMap<String, Vec<String>> = HashMap::new();
     for url in urls {
+        if is_aws_transcribe_url(url) {
+            continue;
+        }
         if let Ok(parsed) = url_crate::Url::parse(url) {
             if let Some(host) = parsed.host_str() {
                 host_to_labels
@@ -13197,6 +13200,12 @@ fn default_labels_json() -> Option<PathBuf> {
 fn should_use_ws(url: &str) -> bool {
     let us = url.to_ascii_lowercase();
     us.starts_with("ws://") || us.starts_with("wss://")
+}
+
+fn is_aws_transcribe_url(url: &str) -> bool {
+    url.trim()
+        .to_ascii_lowercase()
+        .starts_with("aws-transcribe://")
 }
 
 fn linear_pcm_bits_from_ext(ext: &str) -> Option<u16> {
@@ -20653,6 +20662,336 @@ async fn run_deepgram_sdk_tests(
     Ok(results)
 }
 
+static AWS_TRANSCRIBE_CLIENTS: OnceLock<
+    tokio::sync::Mutex<HashMap<String, aws_sdk_transcribestreaming::Client>>,
+> = OnceLock::new();
+
+async fn get_aws_transcribe_client(
+    region: &str,
+    profile: Option<&str>,
+) -> aws_sdk_transcribestreaming::Client {
+    let cache_key = format!("{}|{}", region, profile.unwrap_or(""));
+    let lock = AWS_TRANSCRIBE_CLIENTS.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()));
+    let mut map = lock.lock().await;
+    if let Some(client) = map.get(&cache_key) {
+        return client.clone();
+    }
+    let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest())
+        .region(aws_config::Region::new(region.to_string()));
+    if let Some(prof) = profile.filter(|p| !p.trim().is_empty()) {
+        loader = loader.profile_name(prof.trim());
+    }
+    let cfg = loader.load().await;
+    let client = aws_sdk_transcribestreaming::Client::new(&cfg);
+    map.insert(cache_key, client.clone());
+    client
+}
+
+fn normalize_aws_language_code(raw: &str) -> String {
+    let trimmed = raw.trim().replace('_', "-");
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("en") {
+        "en-US".to_string()
+    } else {
+        trimmed
+    }
+}
+
+fn extract_pcm_bytes_for_aws(payload: &AudioPayload) -> Result<(Vec<u8>, u32)> {
+    let data = payload.bytes.as_ref();
+    if data.len() >= 44 && &data[0..4] == b"RIFF" && &data[8..12] == b"WAVE" {
+        let mut offset = 12usize;
+        let mut sample_rate = 16_000u32;
+        while offset + 8 <= data.len() {
+            let chunk_id = &data[offset..offset + 4];
+            let chunk_size = u32::from_le_bytes(
+                data[offset + 4..offset + 8]
+                    .try_into()
+                    .map_err(|_| anyhow!("invalid wav chunk size"))?,
+            ) as usize;
+            offset += 8;
+            let end = (offset + chunk_size).min(data.len());
+            if chunk_id == b"fmt " && end >= offset + 16 {
+                sample_rate = u32::from_le_bytes(
+                    data[offset + 4..offset + 8]
+                        .try_into()
+                        .map_err(|_| anyhow!("invalid wav sample rate"))?,
+                );
+            } else if chunk_id == b"data" {
+                return Ok((data[offset..end].to_vec(), sample_rate));
+            }
+            offset = end + (chunk_size % 2);
+        }
+        return Err(anyhow!("WAV payload {} missing data chunk", payload.name));
+    }
+    let sr = payload.pcm_sample_rate.unwrap_or(16_000);
+    Ok((data.to_vec(), sr))
+}
+
+async fn send_once_aws_transcribe(
+    url: &str,
+    payload: &AudioPayload,
+    expected_label: Option<&str>,
+    rolling: Option<Arc<RollingMetrics>>,
+    headers: &HeadersSpec,
+    log_send: bool,
+) -> Result<(
+    SendOutcome,
+    Option<FailDetail>,
+    Option<usize>,
+    Vec<u64>,
+    Option<String>,
+    ReqLogValidation,
+    Option<u64>,
+    Option<String>,
+    Option<Vec<DiarizedSegment>>,
+    Option<Vec<TimedWord>>,
+)> {
+    use aws_sdk_transcribestreaming::{
+        primitives::Blob,
+        types::{AudioEvent, AudioStream, LanguageCode, MediaEncoding, TranscriptResultStream},
+    };
+
+    let parsed = url_crate::Url::parse(url)
+        .with_context(|| format!("invalid aws-transcribe:// URL: {}", url))?;
+    let mut region = parsed
+        .host_str()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("AWS_REGION").ok())
+        .unwrap_or_else(|| "us-west-2".to_string());
+    let mut language = "en-US".to_string();
+    let mut vocabulary: Option<String> = None;
+    let mut profile: Option<String> = std::env::var("AWS_PROFILE").ok();
+    let mut pace: f64 = 0.0;
+    let mut chunk_ms: u64 = 100;
+    let mut rate_override: Option<u32> = None;
+
+    for (k, v) in parsed.query_pairs() {
+        match k.as_ref() {
+            "region" if !v.trim().is_empty() => region = v.trim().to_string(),
+            "language" | "language_code" if !v.trim().is_empty() => {
+                language = normalize_aws_language_code(&v);
+            }
+            "vocabulary" | "vocabulary_name" if !v.trim().is_empty() => {
+                vocabulary = Some(v.trim().to_string());
+            }
+            "profile" if !v.trim().is_empty() => profile = Some(v.trim().to_string()),
+            "pace" | "rtf" => {
+                if let Ok(p) = v.trim().parse::<f64>() {
+                    pace = p.max(0.0);
+                }
+            }
+            "chunk_ms" => {
+                if let Ok(c) = v.trim().parse::<u64>() {
+                    chunk_ms = c.clamp(20, 1000);
+                }
+            }
+            "sample_rate" | "sample_rate_hertz" => {
+                if let Ok(sr) = v.trim().parse::<u32>() {
+                    rate_override = Some(sr);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let req_log_meta = ReqLogValidation {
+        input_format: infer_format_from_payload(payload),
+        file_duration_ms: None,
+    };
+    let backend_label = Some(match vocabulary.as_deref() {
+        Some(v) => format!("aws-transcribe({v})"),
+        None => "aws-transcribe".to_string(),
+    });
+
+    if log_send {
+        println!(
+            "Sending {} ({} bytes) to AWS Transcribe (region={}, lang={}, vocab={}, pace={:.1}x)",
+            payload.name,
+            payload.bytes.len(),
+            region,
+            language,
+            vocabulary.as_deref().unwrap_or("-"),
+            pace
+        );
+    }
+
+    let (pcm_bytes, detected_sr) = extract_pcm_bytes_for_aws(payload)?;
+    let sample_rate = rate_override.unwrap_or(detected_sr);
+    let chunk_bytes = (((sample_rate as u64) * 2 * chunk_ms) / 1000).max(320) as usize;
+    let client = get_aws_transcribe_client(&region, profile.as_deref()).await;
+
+    let req_start = Instant::now();
+    let input = async_stream::stream! {
+        let stream_start = Instant::now();
+        let mut bytes_sent = 0usize;
+        let mut first = true;
+        for frame in pcm_bytes.chunks(chunk_bytes) {
+            if pace > 0.0 && !first {
+                let expected_s = (bytes_sent as f64 / ((sample_rate as usize) * 2) as f64) / pace;
+                let elapsed_s = stream_start.elapsed().as_secs_f64();
+                if expected_s > elapsed_s {
+                    tokio::time::sleep(Duration::from_secs_f64(expected_s - elapsed_s)).await;
+                }
+            }
+            first = false;
+            for piece in frame.chunks(8 * 1024) {
+                yield Ok(AudioStream::AudioEvent(
+                    AudioEvent::builder().audio_chunk(Blob::new(piece.to_vec())).build(),
+                ));
+            }
+            bytes_sent += frame.len();
+        }
+    };
+
+    let mut builder = client
+        .start_stream_transcription()
+        .language_code(LanguageCode::from(language.as_str()))
+        .media_sample_rate_hertz(sample_rate as i32)
+        .media_encoding(MediaEncoding::Pcm)
+        .audio_stream(input.into());
+    if let Some(ref vocab) = vocabulary {
+        builder = builder.vocabulary_name(vocab);
+    }
+
+    let resp = match builder.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            let msg = format!("AWS Transcribe start error: {e}");
+            if headers.verbose {
+                println!("aws-transcribe error ({}): {}", payload.name, msg);
+            }
+            return Ok((
+                SendOutcome::Fail,
+                Some(FailDetail {
+                    status: None,
+                    message: Some(msg),
+                    body_preview: None,
+                    response_headers: Vec::new(),
+                }),
+                None,
+                Vec::new(),
+                None,
+                req_log_meta,
+                None,
+                backend_label,
+                None,
+                None,
+            ));
+        }
+    };
+
+    let mut stream = resp.transcript_result_stream;
+    let mut first_byte_ms: Option<u64> = None;
+    let mut part_ms: Vec<u64> = Vec::new();
+    let mut settled_parts: Vec<String> = Vec::new();
+
+    loop {
+        match stream.recv().await {
+            Ok(Some(TranscriptResultStream::TranscriptEvent(ev))) => {
+                if let Some(t) = ev.transcript() {
+                    for res in t.results() {
+                        let text = res
+                            .alternatives()
+                            .first()
+                            .and_then(|a| a.transcript())
+                            .unwrap_or("")
+                            .trim();
+                        if text.is_empty() {
+                            continue;
+                        }
+                        let elapsed = req_start.elapsed().as_millis() as u64;
+                        if first_byte_ms.is_none() {
+                            first_byte_ms = Some(elapsed);
+                        }
+                        part_ms.push(elapsed);
+                        if !res.is_partial() {
+                            settled_parts.push(text.to_string());
+                        }
+                    }
+                }
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(e) => {
+                let msg = format!("AWS Transcribe stream error: {e}");
+                return Ok((
+                    SendOutcome::Fail,
+                    Some(FailDetail {
+                        status: None,
+                        message: Some(msg),
+                        body_preview: None,
+                        response_headers: Vec::new(),
+                    }),
+                    None,
+                    part_ms,
+                    None,
+                    req_log_meta,
+                    first_byte_ms,
+                    backend_label,
+                    None,
+                    None,
+                ));
+            }
+        }
+    }
+
+    let assembled = settled_parts.join(" ");
+    if !assembled.is_empty() {
+        println!("final transcript ({}): {}", payload.name, assembled);
+    } else {
+        println!("final transcript ({}): <empty>", payload.name);
+    }
+
+    let mut dist_opt: Option<usize> = None;
+    if let Some(expected) = expected_label {
+        let norm = Normalizer::default();
+        let ne = norm.normalize_all(expected);
+        let na = norm.normalize_all(&assembled);
+        if !ne.is_empty() || !na.is_empty() {
+            dist_opt = Some(strsim::levenshtein(&ne, &na));
+        }
+    }
+
+    let client_complete_ms = req_start.elapsed().as_millis() as f64;
+    {
+        use tracing::info;
+        info!(
+            "event=instant outcome=ok status=200 client_complete_ms={:.6} rtt_ms={:.6}",
+            client_complete_ms, client_complete_ms
+        );
+    }
+    if let Some(roll) = rolling {
+        roll.record(Sample {
+            at: Instant::now(),
+            client_complete_ms: Some(client_complete_ms),
+            audio_ms: Some(payload.duration_ms as f64),
+            api_total_ms: None,
+            gpu_ms: None,
+            total_ms: None,
+            stage_body_ms: None,
+            stage_queue_ms: None,
+            stage_decode_ms: None,
+            stage_infer_ms: None,
+        })
+        .await;
+    }
+
+    let ttfb_ms = first_byte_ms.or(Some(client_complete_ms as u64));
+    Ok((
+        SendOutcome::Ok,
+        None,
+        dist_opt,
+        part_ms,
+        Some(assembled),
+        req_log_meta,
+        ttfb_ms,
+        backend_label,
+        None,
+        None,
+    ))
+}
+
 async fn send_once(
     client: &Client,
     url: &str,
@@ -20678,6 +21017,17 @@ async fn send_once(
     Option<Vec<DiarizedSegment>>, // diarized segments if diarization was enabled
     Option<Vec<TimedWord>>,       // timed words if available
 )> {
+    if is_aws_transcribe_url(url) {
+        return send_once_aws_transcribe(
+            url,
+            payload,
+            expected_label,
+            rolling,
+            headers,
+            log_send,
+        )
+        .await;
+    }
     // Use PCM decode hints for media-api, or STT payload hints for ASR APIs
     let final_url = if pcm_mode {
         url_with_pcm_decode_hints(url, payload).unwrap_or_else(|_| url.to_string())

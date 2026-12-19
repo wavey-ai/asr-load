@@ -238,7 +238,7 @@ Key characteristics:
 
 | Flag | Default | Env | Description |
 |------|---------|-----|-------------|
-| `--url <URL>` | - | `API` | Full URL (e.g., `https://api.example.com/v1/listen`). Multiple URLs run in parallel. |
+| `--url <URL>` | - | `API` | Full URL (`https://.../v1/listen`, `wss://.../v1/listen`, or `aws-transcribe://<region>?language=en-US&pace=0`). Multiple URLs run side-by-side. |
 | `--api <URL>` | `https://api.example.com` | - | Base API URL |
 | `--hostname <HOST>` | - | - | Override hostname only (uses https) |
 | `--path <PATH>` | `/v1/listen` | - | Request path joined to `--api` |
